@@ -254,6 +254,14 @@ impl Tracker {
             }
         }
 
+        // Before attaching to new processes and capturing stacks, which take a while: the CPU time
+        // of the threads has to cover the same interval as that of their processes
+        self.system.measure_threads(
+            current
+                .keys()
+                .map(|pid| (*pid, new_processes.contains(pid))),
+        );
+
         self.spies.sync(
             &current
                 .keys()

@@ -17,6 +17,9 @@ pub struct SystemMeasurements {
     previous_cpu_times: HashMap<Pid, u64>,
     /// Measures the CPU time of threads, which sysinfo does not do for all threads
     thread_cpu_times: ThreadCpuTimes,
+    /// The CPU time each thread used since the previous refresh, by process, see
+    /// [`Self::measure_threads`]
+    thread_usage: HashMap<Pid, HashMap<u64, Duration>>,
     /// The busy and total time of all cores until this and the previous refresh, see
     /// [`read_cpu_ticks`]
     cpu_ticks: Option<CpuTicks>,
@@ -33,6 +36,7 @@ impl SystemMeasurements {
             refresh_interval: None,
             previous_cpu_times: HashMap::new(),
             thread_cpu_times: ThreadCpuTimes::default(),
+            thread_usage: HashMap::new(),
             cpu_ticks: None,
             previous_cpu_ticks: None,
             record_pss,
@@ -124,6 +128,28 @@ impl SystemMeasurements {
             .refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage());
         self.thread_cpu_times
             .next_refresh(|pid| self.system.process(pid).is_some());
+        self.thread_usage.clear();
+    }
+
+    /// Measures the CPU time the threads of `processes` used since the previous refresh. Each
+    /// process comes with whether it started since then, see [`Self::get_process_info`].
+    ///
+    /// Call this right after [`Self::refresh`], before anything that takes a while, like capturing
+    /// stacks. The time is divided by the interval between two refreshes, like that of the
+    /// processes, so it has to be measured at the same moment. Read later, the threads of a
+    /// process seemed to use several times the CPU of the process in one sample and less in the
+    /// next, as capturing stacks takes longer or shorter.
+    pub fn measure_threads(&mut self, processes: impl IntoIterator<Item = (Pid, bool)>) {
+        let usage = processes
+            .into_iter()
+            .map(|(pid, started_since_last_refresh)| {
+                let used = self
+                    .thread_cpu_times
+                    .since_previous_refresh(pid, started_since_last_refresh);
+                (pid, used)
+            })
+            .collect();
+        self.thread_usage = usage;
     }
 
     /// The CPU usage of a process since the previous refresh, where 100% is one core.
@@ -153,14 +179,17 @@ impl SystemMeasurements {
         }
     }
 
+    /// The resources of a process since the previous refresh. The CPU of its threads is only known
+    /// if [`Self::measure_threads`] measured them.
+    ///
+    /// `started_since_last_refresh` marks processes that did not exist during the previous refresh,
+    /// so all the CPU time they used so far counts.
     pub fn get_process_info(
         &mut self,
         pid: Pid,
         started_since_last_refresh: bool,
     ) -> Option<ProcessResources> {
-        let thread_cpu_times = self
-            .thread_cpu_times
-            .since_previous_refresh(pid, started_since_last_refresh);
+        let thread_cpu_times = self.thread_usage.remove(&pid).unwrap_or_default();
         let process = self.system.process(pid)?;
         let process_cpu = self.cpu_usage(process, started_since_last_refresh);
         let cpus = self.system.cpus().len().max(1) as u32;
@@ -486,5 +515,38 @@ cancelled_write_bytes: 0
         }
 
         assert!(total(&mut reader) - before >= Duration::from_millis(50));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn measures_threads_over_the_interval_between_refreshes() {
+        let pid = Pid::from_u32(std::process::id());
+        let busy = |duration: Duration| {
+            let start = Instant::now();
+            while start.elapsed() < duration {
+                std::hint::black_box(());
+            }
+        };
+        // Like a tick of the tracker, where capturing stacks takes a while before the resources
+        // are read
+        let mut system = SystemMeasurements::new(false).unwrap();
+        let mut tick = |capturing_stacks: Duration| {
+            system.refresh();
+            system.measure_threads([(pid, false)]);
+            busy(capturing_stacks);
+            system.get_process_info(pid, false).unwrap()
+        };
+        tick(Duration::ZERO);
+        busy(Duration::from_millis(400));
+        let info = tick(Duration::from_millis(800));
+
+        // This thread was busy for the whole interval, and a thread can not use more than a core.
+        // Measured when the resources are read, it used 1.2 s in 400 ms.
+        let most = info
+            .thread_resources
+            .values()
+            .map(|it| it.cpu)
+            .fold(0.0, f32::max);
+        assert!(most > 20.0 && most < 150.0, "{most}%");
     }
 }
