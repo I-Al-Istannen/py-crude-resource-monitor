@@ -30,7 +30,7 @@ ctrlc = { version = "3.5.2", features = ["termination"] }
 fxprof-processed-profile = "0.8.1"
 zstd = "0.14.3"
 addr2line = "0.27.1"
-object = "0.40.0"
+object = "0.41.0"
 walkdir = "2.5.0"
 crc32fast = "1.5.4"
 debuginfod = "0.3.0"
