@@ -50,10 +50,11 @@ A small utility to monitor resource usage of Python processes
 Usage: py-crude-resource-monitor <COMMAND>
 
 Commands:
-  profile  Profile a Python process
-  view     Host a web server to view the profile data
-  export   Exports a captured profile to a single, shareable HTML file
-  help     Print this message or the help of the given subcommand(s)
+  profile      Profile a Python process
+  view         Host a web server to view the profile data
+  export       Exports a captured profile to a single, shareable HTML file
+  symbolicate  Resolves native frames that could not be symbolicated while profiling with debug info
+  help         Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -188,5 +189,35 @@ Options:
                          process [default: auto] [possible values: auto, always, never]
       --memory <MEMORY>  Which memory the memory graphs show [default: rss] [possible values: rss,
                          pss]
+  -h, --help             Print help (see more with '--help')
+```
+
+### Symbolicating native frames later
+
+Debug info is often much larger than the binaries themselves, e.g. 800 MB for polars, so you might
+not want it on the machine you profile. With `--native`, native frames in binaries without debug
+info are recorded with their binary and address in it, and `symbolicate` resolves them later with
+debug info from elsewhere. It only uses debug info of the exact build that was profiled, which it
+checks with the build id of the binary or, for conda-forge packages, the CRC of the debug file it
+links to. For example, after profiling in an environment with `polars`:
+
+```bash
+# Elsewhere, in an environment with the same packages and their debug info
+pixi add polars-runtime-32-dbg
+py-crude-resource-monitor symbolicate profile/ --debug-dir .pixi/envs/default
+```
+
+```text
+Resolves native frames that could not be symbolicated while profiling with debug info
+
+Usage: py-crude-resource-monitor symbolicate --debug-dir <DIR> <OUTPUT_DIR>
+
+Arguments:
+  <OUTPUT_DIR>  The directory containing the profile data
+
+Options:
+      --debug-dir <DIR>  A directory to search for binaries and debug files, e.g. a conda
+                         environment. Can be given multiple times. Defaults to the active conda
+                         environment (`CONDA_PREFIX`) [env: CONDA_PREFIX=]
   -h, --help             Print help (see more with '--help')
 ```

@@ -1,3 +1,4 @@
+use crate::symbolicate::NativeLocator;
 use crate::tachyon::{TachyonError, TachyonHelper};
 use crate::types::{NativeCapture, StackTrace};
 use log::{debug, info, warn};
@@ -95,6 +96,7 @@ pub struct SpyHelper {
     /// Processes we could not attach to, with the number of failed attempts and the last error
     failed_attaches: HashMap<py_spy::Pid, (u32, String)>,
     py_spy_config: Config,
+    native_locator: NativeLocator,
 }
 
 impl SpyHelper {
@@ -112,6 +114,7 @@ impl SpyHelper {
                 native_all: native_capture.everything(),
                 ..Default::default()
             },
+            native_locator: NativeLocator::default(),
         }
     }
 
@@ -186,7 +189,21 @@ impl SpyHelper {
             let traces = match self.spies.get_mut(&pid) {
                 Some(spy) => spy
                     .get_stack_traces()
-                    .map(|traces| traces.into_iter().map(StackTrace::from).collect())
+                    .map(|traces| {
+                        traces
+                            .into_iter()
+                            .map(|trace| {
+                                let native = (trace.frames.iter())
+                                    .map(|frame| self.native_locator.locate(frame))
+                                    .collect::<Vec<_>>();
+                                let mut trace = StackTrace::from(trace);
+                                for (frame, native) in trace.frames.iter_mut().zip(native) {
+                                    frame.native = native;
+                                }
+                                trace
+                            })
+                            .collect()
+                    })
                     .map_err(|e| {
                         info!("Sample error {pid}: {e:?}");
                         format!("{e:#}")

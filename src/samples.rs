@@ -112,6 +112,11 @@ impl Write for SampleFile {
     }
 }
 
+/// Whether a sample file is compressed, judging by its name
+pub fn is_compressed(path: &Path) -> bool {
+    path.to_string_lossy().ends_with(COMPRESSED_SUFFIX)
+}
+
 /// The sample files in `dir`, with their names without extension, e.g. `42` or `global`
 pub fn sample_files(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
@@ -137,7 +142,7 @@ pub fn sample_files(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 /// e.g. because the profiler is still running or was killed, is skipped.
 pub fn read_sample_file(path: &Path) -> io::Result<String> {
     let bytes = std::fs::read(path)?;
-    let mut content = if path.to_string_lossy().ends_with(COMPRESSED_SUFFIX) {
+    let mut content = if is_compressed(path) {
         let mut content = Vec::new();
         match zstd::Decoder::new(bytes.as_slice())?.read_to_end(&mut content) {
             Ok(_) => {}
@@ -447,6 +452,7 @@ mod tests {
             line,
             locals: None,
             is_entry: false,
+            native: None,
         }
     }
 

@@ -3,6 +3,7 @@ mod memory_sampler;
 mod resources;
 mod samples;
 mod stacktraces;
+mod symbolicate;
 mod tachyon;
 mod tracker;
 mod types;
@@ -64,6 +65,26 @@ enum Subcommands {
     Export {
         #[command(subcommand)]
         export_subcommand: ExportSubcommand,
+    },
+    /// Resolves native frames that could not be symbolicated while profiling with debug info
+    ///
+    /// Native frames in binaries without debug info, e.g. stripped libraries, are recorded with
+    /// their binary and address in it. This resolves them with debug info from elsewhere, so the
+    /// profiled machine does not need it, and rewrites the profile in place. The debug info must
+    /// be of the exact build that was profiled, which is checked with its build id or CRC. For
+    /// conda packages, use an environment with the same packages and their `-dbg` packages.
+    Symbolicate {
+        /// The directory containing the profile data
+        output_dir: PathBuf,
+        /// A directory to search for binaries and debug files, e.g. a conda environment. Can be
+        /// given multiple times. Defaults to the active conda environment (`CONDA_PREFIX`).
+        #[arg(
+            long = "debug-dir",
+            value_name = "DIR",
+            env = "CONDA_PREFIX",
+            required = true
+        )]
+        debug_dirs: Vec<PathBuf>,
     },
 }
 
@@ -226,6 +247,12 @@ enum ApplicationError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("Error symbolicating the profile at {location}"))]
+    Symbolicate {
+        source: snafu::Whatever,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[cfg(target_os = "macos")]
     #[snafu(display(
         "Insufficient permissions on macOS. Please restart the program using `sudo {program_command}`"
@@ -276,6 +303,12 @@ fn main() -> Result<(), ApplicationError> {
                 .context(ExportSnafu)
                 .map(|_| None)?,
         },
+        Subcommands::Symbolicate {
+            output_dir,
+            debug_dirs,
+        } => symbolicate::symbolicate(&output_dir, &debug_dirs)
+            .context(SymbolicateSnafu)
+            .map(|_| None)?,
     };
 
     if let Some(exit_status) = res {

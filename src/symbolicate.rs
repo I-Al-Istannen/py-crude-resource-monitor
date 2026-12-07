@@ -1,0 +1,266 @@
+//! Resolves native frames that could not be symbolicated while profiling, e.g. in stripped
+//! libraries, with debug info from another machine or environment, e.g. one with the `-dbg`
+//! packages of conda-forge installed. While profiling, we record where these frames are in their
+//! binary and which exact build it is, so the debug info is checked to be that of this build.
+
+use crate::samples::{
+    SampleFile, StackTable, is_compressed, read_sample_file, read_samples, sample_files,
+};
+use crate::types::{BinaryId, Frame, JsonLine, NativeLocation, StackTrace};
+use addr2line::{Loader, Location, demangle_auto};
+use log::{info, warn};
+use object::read::ReadCache;
+use object::{Object, ReadRef};
+use snafu::{ResultExt, Whatever};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+/// Records where the native frames py-spy could not symbolicate are in their binary
+#[derive(Default)]
+pub struct NativeLocator {
+    /// The id of every module, `None` if it has none or cannot be read
+    binaries: HashMap<String, Option<BinaryId>>,
+}
+
+impl NativeLocator {
+    pub fn locate(&mut self, frame: &py_spy::Frame) -> Option<NativeLocation> {
+        let (Some(module), Some(address)) = (&frame.module, frame.module_addr) else {
+            return None;
+        };
+        // py-spy names the frames it could not symbolicate after their address
+        if !frame.name.starts_with("0x") || frame.line != 0 {
+            return None;
+        }
+        if !self.binaries.contains_key(module) {
+            let id = read_ids(Path::new(module)).map(|(id, _)| id);
+            self.binaries.insert(module.clone(), id);
+        }
+        let binary = self.binaries[module].clone()?;
+        Some(NativeLocation { binary, address })
+    }
+}
+
+/// Symbolicates the located native frames in the profile in `profile_dir` with the binaries and
+/// debug files in `debug_dirs`, and replaces the sample files.
+pub fn symbolicate(profile_dir: &Path, debug_dirs: &[PathBuf]) -> Result<(), Whatever> {
+    let mut symbolicator = Symbolicator {
+        files: files_by_name(debug_dirs),
+        loaders: HashMap::new(),
+        cache: HashMap::new(),
+    };
+    // New files are written here and moved over the old ones, so a failure leaves them intact
+    let temp_dir = profile_dir.join(".symbolicate");
+
+    for (name, path) in sample_files(profile_dir).whatever_context("could not list the samples")? {
+        let content = read_sample_file(&path)
+            .with_whatever_context(|_| format!("could not read `{}`", path.display()))?;
+        let mut samples = read_samples(&content)
+            .with_whatever_context(|_| format!("could not parse `{}`", path.display()))?;
+
+        let resolved: usize = (samples.iter_mut())
+            .flat_map(|sample| &mut sample.stacktraces)
+            .map(|trace| symbolicator.symbolicate(trace))
+            .sum();
+        if resolved == 0 {
+            continue;
+        }
+        write_samples(&temp_dir, &name, &path, samples)
+            .with_whatever_context(|_| format!("could not write `{}`", path.display()))?;
+        info!("Resolved {resolved} frames in `{}`", path.display());
+    }
+    if temp_dir.exists() {
+        std::fs::remove_dir(&temp_dir).whatever_context("could not remove the temporary dir")?;
+    }
+    Ok(())
+}
+
+/// Replaces the sample file `name` at `path` with `samples`
+fn write_samples(
+    temp_dir: &Path,
+    name: &str,
+    path: &Path,
+    samples: Vec<JsonLine>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(temp_dir)?;
+    let mut file = SampleFile::open(temp_dir, name, is_compressed(path))?;
+    let mut stacks = StackTable::default();
+    for sample in samples {
+        stacks.write_sample(sample, &mut file)?;
+    }
+    file.close()?;
+    std::fs::rename(temp_dir.join(path.file_name().expect("has a name")), path)
+}
+
+struct Symbolicator {
+    /// The files in the debug directories by their name
+    files: HashMap<OsString, Vec<PathBuf>>,
+    /// `None` if there is no debug info for the binary
+    loaders: HashMap<BinaryId, Option<Loader>>,
+    /// The frames at every location, `None` if the debug info does not know it
+    cache: HashMap<NativeLocation, Option<Vec<Frame>>>,
+}
+
+impl Symbolicator {
+    /// Replaces the located frames of `trace` with the frames at their location, and returns how
+    /// many it replaced.
+    fn symbolicate(&mut self, trace: &mut StackTrace) -> usize {
+        let mut resolved = 0;
+        for frame in std::mem::take(&mut trace.frames) {
+            let module = frame.module.as_deref();
+            match frame.native.as_ref().and_then(|l| self.resolve(l, module)) {
+                Some(frames) => {
+                    resolved += 1;
+                    trace.frames.extend_from_slice(frames);
+                }
+                None => trace.frames.push(frame),
+            }
+        }
+        resolved
+    }
+
+    fn resolve(&mut self, location: &NativeLocation, module: Option<&str>) -> Option<&[Frame]> {
+        if !self.cache.contains_key(location) {
+            let files = &self.files;
+            let loader = (self.loaders.entry(location.binary.clone()))
+                .or_insert_with(|| load(files, &location.binary, module));
+            let frames = (loader.as_ref()).and_then(|l| frames_at(l, location.address, module));
+            self.cache.insert(location.clone(), frames);
+        }
+        self.cache[location].as_deref()
+    }
+}
+
+fn load(
+    files: &HashMap<OsString, Vec<PathBuf>>,
+    binary: &BinaryId,
+    module: Option<&str>,
+) -> Option<Loader> {
+    let module = module.unwrap_or("?");
+    let Some(path) = find_debug_file(files, binary, module) else {
+        warn!("Found no debug info for `{module}` ({binary}), its frames stay unresolved");
+        return None;
+    };
+    info!(
+        "Loading debug info for `{module}` from `{}`",
+        path.display()
+    );
+    Loader::new(&path)
+        .inspect_err(|e| warn!("Could not load `{}`: {e}", path.display()))
+        .ok()
+}
+
+/// The file with the debug info of `binary`, which was loaded from `module` while profiling
+fn find_debug_file(
+    files: &HashMap<OsString, Vec<PathBuf>>,
+    binary: &BinaryId,
+    module: &str,
+) -> Option<PathBuf> {
+    let named = |name: &OsStr| files.get(name).into_iter().flatten();
+    match binary {
+        BinaryId::DebugLink { file, crc } => named(file.as_ref())
+            .find(|path| file_crc(path) == Some(*crc))
+            .cloned(),
+        BinaryId::BuildId(_) => {
+            // The same build of the binary, which might link to a separate debug file
+            let (found, link) = named(Path::new(module).file_name()?).find_map(|path| {
+                let (id, link) = read_ids(path)?;
+                (id == *binary).then_some((path, link))
+            })?;
+            link.and_then(|link| find_debug_file(files, &link, module))
+                .or_else(|| Some(found.clone()))
+        }
+    }
+}
+
+fn files_by_name(dirs: &[PathBuf]) -> HashMap<OsString, Vec<PathBuf>> {
+    let mut files: HashMap<OsString, Vec<PathBuf>> = HashMap::new();
+    for entry in dirs.iter().flat_map(WalkDir::new) {
+        match entry {
+            // Symlinks lead to files we see anyway, or outside the directories
+            Ok(entry) if entry.file_type().is_file() => {
+                let name = entry.file_name().to_owned();
+                files.entry(name).or_default().push(entry.into_path());
+            }
+            Ok(_) => {}
+            Err(e) => warn!("Could not search the debug directories: {e}"),
+        }
+    }
+    files
+}
+
+/// The frames at `address` in the binary of `loader`, innermost first, as there is one for every
+/// function inlined there
+fn frames_at(loader: &Loader, address: u64, module: Option<&str>) -> Option<Vec<Frame>> {
+    let frame = |name: String, location: Option<Location<'_>>| Frame {
+        name,
+        filename: (location.as_ref().and_then(|l| l.file).or(module))
+            .unwrap_or("?")
+            .to_string(),
+        module: module.map(str::to_string),
+        short_filename: None,
+        line: location.and_then(|l| l.line).unwrap_or(0) as i32,
+        locals: None,
+        is_entry: true,
+        native: None,
+    };
+    let mut frames = Vec::new();
+    if let Ok(mut found) = loader.find_frames(address) {
+        while let Ok(Some(found)) = found.next() {
+            if let Some(name) = found
+                .function
+                .and_then(|f| f.demangle().ok().map(|n| n.into_owned()))
+            {
+                frames.push(frame(name, found.location));
+            }
+        }
+    }
+    // The outermost frame is the function the code was compiled into. Its symbol has the full
+    // path, while debug info might only have the bare name, e.g. `in_worker_cold<…>`.
+    let symbol = (loader.find_symbol(address)).map(|s| demangle_auto(s.into(), None).into_owned());
+    match (frames.last_mut(), symbol) {
+        (Some(outermost), Some(symbol)) => outermost.name = symbol,
+        (None, Some(symbol)) => frames.push(frame(symbol, None)),
+        (_, None) => {}
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+/// Identifies a binary by its build id, or else by the debug file it links to
+fn binary_id<'data, R: ReadRef<'data>>(object: &object::File<'data, R>) -> Option<BinaryId> {
+    match object.build_id() {
+        Ok(Some(id)) => Some(BinaryId::BuildId(
+            id.iter().map(|b| format!("{b:02x}")).collect(),
+        )),
+        _ => debug_link(object),
+    }
+}
+
+fn debug_link<'data, R: ReadRef<'data>>(object: &object::File<'data, R>) -> Option<BinaryId> {
+    let (file, crc) = object.gnu_debuglink().ok()??;
+    let file = String::from_utf8_lossy(file).into_owned();
+    Some(BinaryId::DebugLink { file, crc })
+}
+
+/// The id of the binary at `path`, and the debug file it links to
+fn read_ids(path: &Path) -> Option<(BinaryId, Option<BinaryId>)> {
+    let cache = ReadCache::new(File::open(path).ok()?);
+    let object = object::File::parse(&cache).ok()?;
+    Some((binary_id(&object)?, debug_link(&object)))
+}
+
+/// The CRC32 of a file, as debug links store it
+fn file_crc(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match file.read(&mut buffer).ok()? {
+            0 => return Some(hasher.finalize()),
+            read => hasher.update(&buffer[..read]),
+        }
+    }
+}

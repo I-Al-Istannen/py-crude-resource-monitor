@@ -151,6 +151,42 @@ pub struct Frame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locals: Option<Vec<LocalVariable>>,
     pub is_entry: bool,
+    /// Set on native frames that could not be symbolicated while profiling, e.g. because their
+    /// binary is stripped, so `symbolicate` can resolve them later with debug info from elsewhere
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeLocation>,
+}
+
+/// Where the code of a native frame is in its binary, independent of where the binary was loaded
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeLocation {
+    pub binary: BinaryId,
+    /// The virtual address in the binary, as its ELF headers and debug info number them
+    pub address: u64,
+}
+
+/// Identifies the exact build of a binary, so we never use debug info of a different build
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BinaryId {
+    /// The GNU build id of the binary, in hex. Its debug info has the same id.
+    BuildId(String),
+    /// The separate debug file named in the `.gnu_debuglink` of a binary without a build id, as
+    /// conda-forge builds them
+    DebugLink {
+        file: String,
+        /// The CRC32 of the debug file
+        crc: u32,
+    },
+}
+
+impl Display for BinaryId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BuildId(id) => write!(f, "build id {id}"),
+            Self::DebugLink { file, crc } => write!(f, "debug file `{file}` with CRC {crc:08x}"),
+        }
+    }
 }
 
 impl From<py_spy::Frame> for Frame {
@@ -165,6 +201,7 @@ impl From<py_spy::Frame> for Frame {
                 .locals
                 .map(|locals| locals.into_iter().map(|l| l.into()).collect()),
             is_entry: frame.is_entry,
+            native: None,
         }
     }
 }

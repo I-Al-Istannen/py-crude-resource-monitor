@@ -22,6 +22,7 @@ fn stacktrace(thread_id: u64, name: &str) -> StackTrace {
             line: 42,
             locals: None,
             is_entry: false,
+            native: None,
         }],
         process_info: None,
     }
