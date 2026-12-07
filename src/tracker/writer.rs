@@ -1,7 +1,7 @@
 //! Serialize queued samples, keeping file handles bounded and stack IDs valid across reopens.
 
 use super::{SerializeSampleSnafu, TrackerError, WriteSamplesSnafu};
-use crate::samples::{SampleFile, StackTable, write_line};
+use crate::samples::{SampleFile, StackTable};
 use crate::types::{JsonLine, MemorySample, ProcessMetadata, ProcessResources, StackTrace};
 use log::trace;
 use snafu::ResultExt;
@@ -60,14 +60,8 @@ pub(super) fn write_samples(
             };
             let state = file_states.entry(name).or_default();
 
-            let stacktraces = req
-                .stacktraces
-                .into_iter()
-                .map(|trace| state.stacks.store(trace, &mut *file))
-                .collect::<Result<_, _>>()
-                .context(SerializeSampleSnafu)?;
             let line = JsonLine {
-                stacktraces,
+                stacktraces: req.stacktraces,
                 stacktrace_error: req.stacktrace_error,
                 resources: req.resources,
                 process: req.process,
@@ -77,7 +71,10 @@ pub(super) fn write_samples(
                 time: req.time,
             };
             // The frames and stacks of the sample are flushed with it, so the file stays readable
-            write_line(&mut *file, &line).context(SerializeSampleSnafu)?;
+            state
+                .stacks
+                .write_sample(line, &mut *file)
+                .context(SerializeSampleSnafu)?;
             file.flush_lines().context(WriteSamplesSnafu { path })?;
 
             state.next_index += 1;

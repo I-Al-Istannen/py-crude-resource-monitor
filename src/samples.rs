@@ -206,6 +206,30 @@ pub struct StackTable {
 }
 
 impl StackTable {
+    /// Writes a sample to `out`, after the frames and stacks it uses that are not in it yet.
+    pub fn write_sample(
+        &mut self,
+        sample: JsonLine,
+        out: &mut impl Write,
+    ) -> serde_json::Result<()> {
+        let stacktraces = sample
+            .stacktraces
+            .into_iter()
+            .map(|trace| self.store(trace, out))
+            .collect::<Result<_, _>>()?;
+        let line = JsonLine {
+            stacktraces,
+            stacktrace_error: sample.stacktrace_error,
+            resources: sample.resources,
+            process: sample.process,
+            memory_samples: sample.memory_samples,
+            exited: sample.exited,
+            index: sample.index,
+            time: sample.time,
+        };
+        write_line(out, &line)
+    }
+
     /// Converts a thread to the form stored in the file, first writing the frames and stacks it
     /// uses that are not in the file yet to `out`.
     pub fn store(
