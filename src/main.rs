@@ -28,6 +28,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, thread};
 
+/// Federates the debuginfod servers of most distributions, see
+/// <https://sourceware.org/elfutils/Debuginfod.html>
+const DEFAULT_DEBUGINFOD_URL: &str = "https://debuginfod.elfutils.org/";
+
 const CLAP_STYLE: Styles = Styles::styled()
     .header(AnsiColor::Red.on_default().bold())
     .usage(AnsiColor::Red.on_default().bold())
@@ -72,19 +76,30 @@ enum Subcommands {
     /// their binary and address in it. This resolves them with debug info from elsewhere, so the
     /// profiled machine does not need it, and rewrites the profile in place. The debug info must
     /// be of the exact build that was profiled, which is checked with its build id or CRC. For
-    /// conda packages, use an environment with the same packages and their `-dbg` packages.
+    /// conda packages, use an environment with the same packages and their `-dbg` packages. Debug
+    /// info of binaries with a build id, e.g. from Linux distributions, can also be downloaded
+    /// from debuginfod servers.
     Symbolicate {
         /// The directory containing the profile data
         output_dir: PathBuf,
         /// A directory to search for binaries and debug files, e.g. a conda environment. Can be
         /// given multiple times. Defaults to the active conda environment (`CONDA_PREFIX`).
-        #[arg(
-            long = "debug-dir",
-            value_name = "DIR",
-            env = "CONDA_PREFIX",
-            required = true
-        )]
+        #[arg(long = "debug-dir", value_name = "DIR", env = "CONDA_PREFIX")]
         debug_dirs: Vec<PathBuf>,
+        /// A debuginfod server to download the debug info of binaries with a build id from, if
+        /// the debug directories do not have it, e.g. `https://debuginfod.debian.net`. Can be
+        /// given multiple times. Defaults to the servers in `DEBUGINFOD_URLS`, or if it is not
+        /// set, the federating server of elfutils, which covers most distributions but is slow.
+        #[arg(
+            long = "debuginfod",
+            value_name = "URL",
+            env = "DEBUGINFOD_URLS",
+            value_delimiter = ' '
+        )]
+        debuginfod_urls: Vec<String>,
+        /// Do not download debug info from debuginfod servers
+        #[arg(long)]
+        no_debuginfod: bool,
     },
 }
 
@@ -306,9 +321,28 @@ fn main() -> Result<(), ApplicationError> {
         Subcommands::Symbolicate {
             output_dir,
             debug_dirs,
-        } => symbolicate::symbolicate(&output_dir, &debug_dirs)
-            .context(SymbolicateSnafu)
-            .map(|_| None)?,
+            debuginfod_urls,
+            no_debuginfod,
+        } => {
+            // Like elfutils, an empty `DEBUGINFOD_URLS` turns debuginfod off, while an unset one
+            // gets the default. It may separate its servers by several spaces.
+            let debuginfod_urls = if no_debuginfod {
+                vec![]
+            } else if debuginfod_urls.is_empty() && env::var_os("DEBUGINFOD_URLS").is_none() {
+                info!(
+                    "Using the federating debuginfod server {DEFAULT_DEBUGINFOD_URL}, set \
+                    `DEBUGINFOD_URLS` to your distribution's server for faster downloads"
+                );
+                vec![DEFAULT_DEBUGINFOD_URL.to_string()]
+            } else {
+                (debuginfod_urls.into_iter())
+                    .filter(|url| !url.is_empty())
+                    .collect()
+            };
+            symbolicate::symbolicate(&output_dir, &debug_dirs, &debuginfod_urls)
+        }
+        .context(SymbolicateSnafu)
+        .map(|_| None)?,
     };
 
     if let Some(exit_status) = res {

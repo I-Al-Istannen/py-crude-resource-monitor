@@ -207,17 +207,32 @@ pixi add polars-runtime-32-dbg
 py-crude-resource-monitor symbolicate profile/ --debug-dir .pixi/envs/default
 ```
 
+Debug info of binaries with a build id, like the system libraries of Linux distributions, is also
+downloaded from the [debuginfod](https://sourceware.org/elfutils/Debuginfod.html) servers in
+`DEBUGINFOD_URLS`, which many distributions set, and cached where gdb and other tools look for it.
+If it is not set, the federating server of elfutils is used, which covers most distributions but is
+slow. Set it to the server of the profiled machine's distribution to download faster, e.g.
+`https://debuginfod.debian.net`, or turn downloads off with `--no-debuginfod`. conda-forge binaries
+have no build id, so their debug info has to come from `--debug-dir`.
+
 ```text
 Resolves native frames that could not be symbolicated while profiling with debug info
 
-Usage: py-crude-resource-monitor symbolicate --debug-dir <DIR> <OUTPUT_DIR>
+Usage: py-crude-resource-monitor symbolicate [OPTIONS] <OUTPUT_DIR>
 
 Arguments:
   <OUTPUT_DIR>  The directory containing the profile data
 
 Options:
-      --debug-dir <DIR>  A directory to search for binaries and debug files, e.g. a conda
-                         environment. Can be given multiple times. Defaults to the active conda
-                         environment (`CONDA_PREFIX`) [env: CONDA_PREFIX=]
-  -h, --help             Print help (see more with '--help')
+      --debug-dir <DIR>   A directory to search for binaries and debug files, e.g. a conda
+                          environment. Can be given multiple times. Defaults to the active conda
+                          environment (`CONDA_PREFIX`) [env: CONDA_PREFIX=]
+      --debuginfod <URL>  A debuginfod server to download the debug info of binaries with a build id
+                          from, if the debug directories do not have it, e.g.
+                          `https://debuginfod.debian.net`. Can be given multiple times. Defaults to
+                          the servers in `DEBUGINFOD_URLS`, or if it is not set, the federating
+                          server of elfutils, which covers most distributions but is slow [env:
+                          DEBUGINFOD_URLS=]
+      --no-debuginfod     Do not download debug info from debuginfod servers
+  -h, --help              Print help (see more with '--help')
 ```

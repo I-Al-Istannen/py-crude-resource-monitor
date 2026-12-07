@@ -33,6 +33,7 @@ addr2line = "0.27.1"
 object = "0.40.0"
 walkdir = "2.5.0"
 crc32fast = "1.5.4"
+debuginfod = "0.3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 users = "0.11.0"

@@ -8,15 +8,17 @@ use crate::samples::{
 };
 use crate::types::{BinaryId, Frame, JsonLine, NativeLocation, StackTrace};
 use addr2line::{Loader, Location, demangle_auto};
+use debuginfod::CachingClient;
 use log::{info, warn};
 use object::read::ReadCache;
-use object::{Object, ReadRef};
-use snafu::{ResultExt, Whatever};
+use object::{Object, ObjectSection, ReadRef};
+use snafu::{ResultExt, Whatever, whatever};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use walkdir::WalkDir;
 
 /// Records where the native frames py-spy could not symbolicate are in their binary
@@ -46,9 +48,17 @@ impl NativeLocator {
 
 /// Symbolicates the located native frames in the profile in `profile_dir` with the binaries and
 /// debug files in `debug_dirs`, and replaces the sample files.
-pub fn symbolicate(profile_dir: &Path, debug_dirs: &[PathBuf]) -> Result<(), Whatever> {
+pub fn symbolicate(
+    profile_dir: &Path,
+    debug_dirs: &[PathBuf],
+    debuginfod_urls: &[String],
+) -> Result<(), Whatever> {
+    if debug_dirs.is_empty() && debuginfod_urls.is_empty() {
+        whatever!("Give a directory with debug info (`--debug-dir`) or a debuginfod server");
+    }
     let mut symbolicator = Symbolicator {
         files: files_by_name(debug_dirs),
+        debuginfod: debuginfod_client(debuginfod_urls)?,
         loaders: HashMap::new(),
         cache: HashMap::new(),
     };
@@ -78,6 +88,28 @@ pub fn symbolicate(profile_dir: &Path, debug_dirs: &[PathBuf]) -> Result<(), Wha
     Ok(())
 }
 
+/// A client for the debuginfod servers at `urls` that caches the files in the standard place, so
+/// other tools like gdb share them
+fn debuginfod_client(urls: &[String]) -> Result<Option<CachingClient>, Whatever> {
+    // The default 30 s timeout of reqwest includes reading the body, which large debug files exceed
+    let http = (debuginfod::reqwest::blocking::Client::builder())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(None)
+        .build()
+        .whatever_context("could not create an HTTP client")?;
+    let client = (debuginfod::Client::builder().http_client(http))
+        .build(urls.iter().map(String::as_str))
+        .map_err(|e| whatever_error(format!("invalid debuginfod server: {e:#}")))?;
+    client
+        .map(CachingClient::from_env)
+        .transpose()
+        .map_err(|e| whatever_error(format!("could not set up the debuginfod cache: {e:#}")))
+}
+
+fn whatever_error(message: String) -> Whatever {
+    snafu::FromString::without_source(message)
+}
+
 /// Replaces the sample file `name` at `path` with `samples`
 fn write_samples(
     temp_dir: &Path,
@@ -98,6 +130,7 @@ fn write_samples(
 struct Symbolicator {
     /// The files in the debug directories by their name
     files: HashMap<OsString, Vec<PathBuf>>,
+    debuginfod: Option<CachingClient>,
     /// `None` if there is no debug info for the binary
     loaders: HashMap<BinaryId, Option<Loader>>,
     /// The frames at every location, `None` if the debug info does not know it
@@ -124,9 +157,9 @@ impl Symbolicator {
 
     fn resolve(&mut self, location: &NativeLocation, module: Option<&str>) -> Option<&[Frame]> {
         if !self.cache.contains_key(location) {
-            let files = &self.files;
+            let (files, debuginfod) = (&self.files, self.debuginfod.as_ref());
             let loader = (self.loaders.entry(location.binary.clone()))
-                .or_insert_with(|| load(files, &location.binary, module));
+                .or_insert_with(|| load(files, debuginfod, &location.binary, module));
             let frames = (loader.as_ref()).and_then(|l| frames_at(l, location.address, module));
             self.cache.insert(location.clone(), frames);
         }
@@ -136,13 +169,35 @@ impl Symbolicator {
 
 fn load(
     files: &HashMap<OsString, Vec<PathBuf>>,
+    debuginfod: Option<&CachingClient>,
     binary: &BinaryId,
     module: Option<&str>,
 ) -> Option<Loader> {
     let module = module.unwrap_or("?");
-    let Some(path) = find_debug_file(files, binary, module) else {
-        warn!("Found no debug info for `{module}` ({binary}), its frames stay unresolved");
-        return None;
+    // Debug info found locally comes first. A stripped binary only has its symbols, without
+    // inlined functions or lines, so the debuginfod servers might have something better.
+    let local = find_debug_file(files, binary, module);
+    let path = match (local, binary, debuginfod) {
+        (Some(local), _, _) if has_dwarf(&local) => local,
+        (local, BinaryId::BuildId(build_id), Some(debuginfod)) => {
+            info!("Getting debug info for `{module}` ({binary}) from debuginfod or its cache");
+            match debuginfod.fetch_debug_info(&debuginfod::BuildId::formatted(build_id.as_str())) {
+                Ok(Some(path)) => path,
+                Ok(None) => local.or_else(|| {
+                    warn!("No debuginfod server has debug info for `{module}` ({binary})");
+                    None
+                })?,
+                Err(e) => local.or_else(|| {
+                    warn!("Could not download debug info for `{module}` ({binary}): {e:#}");
+                    None
+                })?,
+            }
+        }
+        (Some(local), _, _) => local,
+        (None, _, _) => {
+            warn!("Found no debug info for `{module}` ({binary}), its frames stay unresolved");
+            return None;
+        }
     };
     info!(
         "Loading debug info for `{module}` from `{}`",
@@ -151,6 +206,17 @@ fn load(
     Loader::new(&path)
         .inspect_err(|e| warn!("Could not load `{}`: {e}", path.display()))
         .ok()
+}
+
+/// Whether a file has DWARF debug info
+fn has_dwarf(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let cache = ReadCache::new(file);
+    object::File::parse(&cache).is_ok_and(|object| {
+        (object.section_by_name(".debug_info")).is_some_and(|section| section.size() > 0)
+    })
 }
 
 /// The file with the debug info of `binary`, which was loaded from `module` while profiling
