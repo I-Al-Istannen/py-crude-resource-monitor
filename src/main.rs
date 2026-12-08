@@ -82,8 +82,9 @@ enum Subcommands {
     Symbolicate {
         /// The directory containing the profile data
         output_dir: PathBuf,
-        /// A directory to search for binaries and debug files, e.g. a conda environment. Can be
-        /// given multiple times. Defaults to the active conda environment (`CONDA_PREFIX`).
+        /// A directory to search for binaries and debug files, e.g. a conda environment, or the
+        /// root or `/usr/lib/debug` of a Linux system with debug packages. Can be given multiple
+        /// times. Defaults to the active conda environment (`CONDA_PREFIX`).
         #[arg(long = "debug-dir", value_name = "DIR", env = "CONDA_PREFIX")]
         debug_dirs: Vec<PathBuf>,
         /// A debuginfod server to download the debug info of binaries with a build id from, if

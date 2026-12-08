@@ -57,6 +57,7 @@ pub fn symbolicate(
         whatever!("Give a directory with debug info (`--debug-dir`) or a debuginfod server");
     }
     let mut symbolicator = Symbolicator {
+        debug_dirs: debug_dirs.to_vec(),
         files: files_by_name(debug_dirs),
         debuginfod: debuginfod_client(debuginfod_urls)?,
         loaders: HashMap::new(),
@@ -128,6 +129,7 @@ fn write_samples(
 }
 
 struct Symbolicator {
+    debug_dirs: Vec<PathBuf>,
     /// The files in the debug directories by their name
     files: HashMap<OsString, Vec<PathBuf>>,
     debuginfod: Option<CachingClient>,
@@ -157,9 +159,10 @@ impl Symbolicator {
 
     fn resolve(&mut self, location: &NativeLocation, module: Option<&str>) -> Option<&[Frame]> {
         if !self.cache.contains_key(location) {
-            let (files, debuginfod) = (&self.files, self.debuginfod.as_ref());
+            let (dirs, files) = (&self.debug_dirs, &self.files);
+            let debuginfod = self.debuginfod.as_ref();
             let loader = (self.loaders.entry(location.binary.clone()))
-                .or_insert_with(|| load(files, debuginfod, &location.binary, module));
+                .or_insert_with(|| load(dirs, files, debuginfod, &location.binary, module));
             let frames = (loader.as_ref()).and_then(|l| frames_at(l, location.address, module));
             self.cache.insert(location.clone(), frames);
         }
@@ -168,6 +171,7 @@ impl Symbolicator {
 }
 
 fn load(
+    dirs: &[PathBuf],
     files: &HashMap<OsString, Vec<PathBuf>>,
     debuginfod: Option<&CachingClient>,
     binary: &BinaryId,
@@ -176,7 +180,7 @@ fn load(
     let module = module.unwrap_or("?");
     // Debug info found locally comes first. A stripped binary only has its symbols, without
     // inlined functions or lines, so the debuginfod servers might have something better.
-    let local = find_debug_file(files, binary, module);
+    let local = find_debug_file(dirs, files, binary, module);
     let path = match (local, binary, debuginfod) {
         (Some(local), _, _) if has_dwarf(&local) => local,
         (local, BinaryId::BuildId(build_id), Some(debuginfod)) => {
@@ -221,6 +225,7 @@ fn has_dwarf(path: &Path) -> bool {
 
 /// The file with the debug info of `binary`, which was loaded from `module` while profiling
 fn find_debug_file(
+    dirs: &[PathBuf],
     files: &HashMap<OsString, Vec<PathBuf>>,
     binary: &BinaryId,
     module: &str,
@@ -230,16 +235,37 @@ fn find_debug_file(
         BinaryId::DebugLink { file, crc } => named(file.as_ref())
             .find(|path| file_crc(path) == Some(*crc))
             .cloned(),
-        BinaryId::BuildId(_) => {
+        BinaryId::BuildId(build_id) => {
             // The same build of the binary, which might link to a separate debug file
-            let (found, link) = named(Path::new(module).file_name()?).find_map(|path| {
-                let (id, link) = read_ids(path)?;
-                (id == *binary).then_some((path, link))
-            })?;
-            link.and_then(|link| find_debug_file(files, &link, module))
-                .or_else(|| Some(found.clone()))
+            let by_name = (|| {
+                let (found, link) = named(Path::new(module).file_name()?).find_map(|path| {
+                    let (id, link) = read_ids(path)?;
+                    (id == *binary).then_some((path, link))
+                })?;
+                link.and_then(|link| find_debug_file(dirs, files, &link, module))
+                    .or_else(|| Some(found.clone()))
+            })();
+            // A copy of a stripped binary only has its symbols, so the debug file is better
+            match (by_name, build_id_file(dirs, binary, build_id)) {
+                (Some(by_name), _) if has_dwarf(&by_name) => Some(by_name),
+                (by_name, by_id) => by_id.or(by_name),
+            }
         }
     }
+}
+
+/// The debug file of `binary` in the `.build-id` directory where Linux distributions put it, e.g.
+/// `/usr/lib/debug/.build-id/ab/cdef….debug`. The debug directories can be that directory or a
+/// root file system containing it.
+fn build_id_file(dirs: &[PathBuf], binary: &BinaryId, build_id: &str) -> Option<PathBuf> {
+    let (prefix, rest) = build_id.split_at_checked(2)?;
+    let path = Path::new(".build-id")
+        .join(prefix)
+        .join(format!("{rest}.debug"));
+    // Distributions often link these to the debug file, which we follow here
+    (dirs.iter())
+        .flat_map(|dir| [dir.join(&path), dir.join("usr/lib/debug").join(&path)])
+        .find(|path| read_ids(path).is_some_and(|(id, _)| id == *binary))
 }
 
 fn files_by_name(dirs: &[PathBuf]) -> HashMap<OsString, Vec<PathBuf>> {

@@ -212,8 +212,11 @@ downloaded from the [debuginfod](https://sourceware.org/elfutils/Debuginfod.html
 `DEBUGINFOD_URLS`, which many distributions set, and cached where gdb and other tools look for it.
 If it is not set, the federating server of elfutils is used, which covers most distributions but is
 slow. Set it to the server of the profiled machine's distribution to download faster, e.g.
-`https://debuginfod.debian.net`, or turn downloads off with `--no-debuginfod`. conda-forge binaries
-have no build id, so their debug info has to come from `--debug-dir`.
+`https://debuginfod.debian.net`, or turn downloads off with `--no-debuginfod`. Debug packages of
+Linux distributions can also be used offline: `--debug-dir` finds their files in
+`/usr/lib/debug/.build-id`, given that directory or the root of a system with them installed, e.g.
+an extracted container image. conda-forge binaries have no build id, so their debug info has to come
+from `--debug-dir`.
 
 ```text
 Resolves native frames that could not be symbolicated while profiling with debug info
@@ -225,7 +228,8 @@ Arguments:
 
 Options:
       --debug-dir <DIR>   A directory to search for binaries and debug files, e.g. a conda
-                          environment. Can be given multiple times. Defaults to the active conda
+                          environment, or the root or `/usr/lib/debug` of a Linux system with debug
+                          packages. Can be given multiple times. Defaults to the active conda
                           environment (`CONDA_PREFIX`) [env: CONDA_PREFIX=]
       --debuginfod <URL>  A debuginfod server to download the debug info of binaries with a build id
                           from, if the debug directories do not have it, e.g.
